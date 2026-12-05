@@ -207,6 +207,22 @@ def admin_sales_required_from_session():
     return role_checker
 
 
+def employee_sales_required_from_session():
+    """Require admin, cashier, employee, or sales role from session
+
+    Narrow variant of employee_required_from_session() that also allows
+    sales, for the Demand module only.
+    """
+    async def role_checker(current_user: User = Depends(get_current_user_from_session)):
+        if current_user.role.name not in ["employee", "cashier", "admin", "sales"]:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Employee, cashier, admin, or sales access required"
+            )
+        return current_user
+    return role_checker
+
+
 def employee_production_required_from_session():
     """Require admin, cashier, employee, or production role from session
 

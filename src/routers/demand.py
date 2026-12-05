@@ -1,18 +1,52 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, status as http_status
+from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, status as http_status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, or_, and_
 from sqlalchemy.exc import IntegrityError
 from typing import Optional
 from uuid import UUID
 from datetime import datetime, timedelta
+import logging
+import uuid as uuid_lib
 
 from ..database.database import get_db
 from ..models.user import User
 from ..models.demand import Demand, DemandCreate
 from ..models.demand_item import DemandItem
-from ..auth.session_auth import employee_required_from_session, get_current_user_from_session
+from ..auth.session_auth import employee_sales_required_from_session, get_current_user_from_session
+from ..services.cloudinary_service import CloudinaryService
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
+
+DEMAND_IMAGE_FOLDER = "demands"  # Cloudinary: european-sports/demands/
+DEMAND_IMAGE_MAX_BYTES = 5 * 1024 * 1024
+DEMAND_IMAGE_TYPES = ["image/jpeg", "image/jpg", "image/png", "image/webp"]
+
+
+def _clean_image_url(value: Optional[str]) -> Optional[str]:
+    """Empty -> None (no picture). Only our own Cloudinary uploads are accepted."""
+    value = (value or "").strip()
+    if not value:
+        return None
+    if not value.startswith("https://res.cloudinary.com/") or f"/european-sports/{DEMAND_IMAGE_FOLDER}/" not in value:
+        raise HTTPException(
+            status_code=http_status.HTTP_400_BAD_REQUEST,
+            detail="Invalid picture - upload it again"
+        )
+    return value
+
+
+async def _delete_demand_image(image_url: Optional[str]):
+    """Remove a demand picture from Cloudinary (only from the demands folder). Never raises."""
+    if not image_url:
+        return
+    public_id = CloudinaryService.get_public_id_from_url(image_url)
+    if not public_id or not public_id.startswith(f"european-sports/{DEMAND_IMAGE_FOLDER}/"):
+        return
+    try:
+        await CloudinaryService.delete_image(public_id)
+    except Exception as e:
+        logger.warning(f"Demand picture delete failed ({public_id}): {e}")
 
 DEMAND_ITEM_NAME_MAX = 150  # demand_items.name max_length
 
@@ -40,10 +74,45 @@ async def _get_or_create_demand_item(db: AsyncSession, text: str, category: Opti
     return item.id
 
 
+@router.post("/upload-image")
+async def upload_demand_image(
+    file: UploadFile = File(..., description="Demand picture (JPG/PNG/WebP)"),
+    current_user: User = Depends(employee_sales_required_from_session()),
+):
+    """Upload an (optional) demand picture to Cloudinary; the returned URL is
+    sent with /create or /update as image_url."""
+    if file.content_type not in DEMAND_IMAGE_TYPES:
+        raise HTTPException(
+            status_code=http_status.HTTP_400_BAD_REQUEST,
+            detail="Only JPG, PNG or WebP pictures are allowed"
+        )
+    file_bytes = await file.read()
+    if not file_bytes:
+        raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail="Picture is empty")
+    if len(file_bytes) > DEMAND_IMAGE_MAX_BYTES:
+        raise HTTPException(
+            status_code=http_status.HTTP_400_BAD_REQUEST,
+            detail="Picture must be less than 5MB"
+        )
+    try:
+        image_url = await CloudinaryService.upload_image(
+            file_bytes=file_bytes,
+            folder=DEMAND_IMAGE_FOLDER,
+            public_id=f"demand_{uuid_lib.uuid4().hex[:12]}",
+        )
+    except Exception as e:
+        logger.error(f"Demand picture upload failed: {e}")
+        raise HTTPException(
+            status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Picture upload failed, try again"
+        )
+    return {"success": True, "url": image_url}
+
+
 @router.post("/create")
 async def create_demand(
     demand_data: DemandCreate,
-    current_user: User = Depends(employee_required_from_session()),
+    current_user: User = Depends(employee_sales_required_from_session()),
     db: AsyncSession = Depends(get_db)
 ):
     """Record a customer demand for an article not currently available in the shop."""
@@ -75,6 +144,7 @@ async def create_demand(
         category=demand_data.category.strip(),
         customer_name=demand_data.customer_name.strip() if demand_data.customer_name else None,
         customer_phone=demand_data.customer_phone.strip() if demand_data.customer_phone else None,
+        image_url=_clean_image_url(demand_data.image_url),
         created_by=current_user.id,
     )
     db.add(demand)
@@ -93,7 +163,7 @@ async def get_demands(
     search_string: Optional[str] = None,
     page: int = 1,
     limit: int = 8,
-    current_user: User = Depends(employee_required_from_session()),
+    current_user: User = Depends(employee_sales_required_from_session()),
     db: AsyncSession = Depends(get_db)
 ):
     """List recorded demands with optional search filtering."""
@@ -133,6 +203,7 @@ async def get_demands(
             "category": demand.category or "",
             "customer_name": demand.customer_name or "",
             "customer_phone": demand.customer_phone or "",
+            "image_url": demand.image_url or "",
             "created_at": demand.created_at.isoformat(),
         }
         for demand in demands
@@ -161,7 +232,7 @@ async def get_demand_stats(
     demand_item_id: Optional[UUID] = None,
     demand_item_ids: Optional[str] = Query(None, description="Comma-separated demand_item ids to compare on one chart"),
     category: Optional[str] = None,
-    current_user: User = Depends(employee_required_from_session()),
+    current_user: User = Depends(employee_sales_required_from_session()),
     db: AsyncSession = Depends(get_db)
 ):
     """
@@ -336,7 +407,7 @@ async def get_demand_list_pdf(
     from_date: Optional[str] = None,
     to_date: Optional[str] = None,
     category: Optional[str] = None,
-    current_user: User = Depends(employee_required_from_session()),
+    current_user: User = Depends(employee_sales_required_from_session()),
     db: AsyncSession = Depends(get_db)
 ):
     """
@@ -420,7 +491,7 @@ async def get_demand_list_excel(
     from_date: Optional[str] = None,
     to_date: Optional[str] = None,
     category: Optional[str] = None,
-    current_user: User = Depends(employee_required_from_session()),
+    current_user: User = Depends(employee_sales_required_from_session()),
     db: AsyncSession = Depends(get_db)
 ):
     """
@@ -536,10 +607,10 @@ async def get_demand_list_excel(
 async def update_demand(
     demand_id: str,
     request_data: dict,
-    current_user: User = Depends(employee_required_from_session()),
+    current_user: User = Depends(employee_sales_required_from_session()),
     db: AsyncSession = Depends(get_db)
 ):
-    """Edit a demand's details (text, category, customer)."""
+    """Edit a demand's details (text, category, customer, picture)."""
     try:
         demand_uuid = UUID(demand_id)
     except ValueError:
@@ -587,9 +658,19 @@ async def update_demand(
         value = (request_data.get("customer_phone") or "").strip()
         demand.customer_phone = value or None
 
+    # Picture: new URL = replace, "" / null = remove. The old one leaves
+    # Cloudinary only after the change is committed.
+    old_image_url = None
+    if "image_url" in request_data:
+        new_image_url = _clean_image_url(request_data.get("image_url"))
+        if new_image_url != demand.image_url:
+            old_image_url = demand.image_url
+            demand.image_url = new_image_url
+
     demand.updated_at = datetime.now()
     await db.commit()
     await db.refresh(demand)
+    await _delete_demand_image(old_image_url)
 
     return {
         "success": True,
@@ -598,6 +679,7 @@ async def update_demand(
         "category": demand.category or "",
         "customer_name": demand.customer_name or "",
         "customer_phone": demand.customer_phone or "",
+        "image_url": demand.image_url or "",
     }
 
 
@@ -630,7 +712,9 @@ async def delete_demand(
             detail="Demand not found"
         )
 
+    image_url = demand.image_url
     await db.delete(demand)
     await db.commit()
+    await _delete_demand_image(image_url)
 
     return {"success": True, "message": "Demand deleted successfully"}

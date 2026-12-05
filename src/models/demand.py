@@ -13,6 +13,7 @@ class Demand(SQLModel, table=True):
     category: Optional[str] = Field(default=None, max_length=100)
     customer_name: Optional[str] = Field(default=None, max_length=100)
     customer_phone: Optional[str] = Field(default=None, max_length=20)
+    image_url: Optional[str] = Field(default=None, max_length=500)  # optional article picture (Cloudinary)
     created_by: uuid.UUID = Field(foreign_key="users.id", index=True)
     created_at: datetime = Field(default_factory=datetime.now, index=True)
     updated_at: datetime = Field(default_factory=datetime.now, index=True)
@@ -25,6 +26,7 @@ class DemandRead(SQLModel):
     category: Optional[str]
     customer_name: Optional[str]
     customer_phone: Optional[str]
+    image_url: Optional[str] = None
     created_by: uuid.UUID
     created_at: datetime
     updated_at: datetime
@@ -36,6 +38,7 @@ class DemandCreate(SQLModel):
     demand_item_id: Optional[uuid.UUID] = None
     customer_name: Optional[str] = None
     customer_phone: Optional[str] = None
+    image_url: Optional[str] = None
 
 
 class DemandUpdate(SQLModel):
@@ -43,3 +46,4 @@ class DemandUpdate(SQLModel):
     category: Optional[str] = None
     customer_name: Optional[str] = None
     customer_phone: Optional[str] = None
+    image_url: Optional[str] = None
