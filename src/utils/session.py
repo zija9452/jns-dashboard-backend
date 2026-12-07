@@ -6,6 +6,13 @@ from ..models.session import UserSession
 from ..models.user import User
 
 
+# A session lasts this long after the LAST request, not after login (sliding): a
+# cashier using the walk-in page all day is never logged out mid-shift (2026-12-07).
+SESSION_LIFETIME = timedelta(hours=10)
+# The expiry is written at most once per this interval, not on every request.
+SESSION_EXTEND_EVERY = timedelta(minutes=5)
+
+
 def generate_session_token():
     """Generate a secure random session token"""
     return secrets.token_urlsafe(32)
@@ -16,7 +23,7 @@ async def create_session(user_id: str, db: AsyncSession, ip_address: str = None,
                         biometric_verified: bool = False):
     """Create a new user session"""
     session_token = generate_session_token()
-    expires_at = datetime.now() + timedelta(hours=10)  # 10-hour session
+    expires_at = datetime.now() + SESSION_LIFETIME
 
     session = UserSession(
         user_id=user_id,
@@ -66,3 +73,10 @@ async def cleanup_expired_sessions(db: AsyncSession):
         await db.delete(session)
 
     await db.commit()
+
+async def extend_session(session: UserSession, db: AsyncSession):
+    """Move the session's end to SESSION_LIFETIME from now (sliding expiry)."""
+    new_expiry = datetime.now() + SESSION_LIFETIME
+    if session.expires_at < new_expiry - SESSION_EXTEND_EVERY:
+        session.expires_at = new_expiry
+        await db.commit()

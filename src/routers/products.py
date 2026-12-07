@@ -19,6 +19,7 @@ from ..services.batch_service import line_ranges
 from ..config.branches import current_branch_name
 from ..auth.session_auth import get_current_user_from_session, admin_required_from_session, admin_employee_required_from_session, admin_employee_warehouse_required_from_session, admin_employee_warehouse_production_required_from_session
 from ..utils.batch_barcode import search_term_for, product_for_batch_barcode
+from ..utils.product_search import product_search
 from sqlmodel import select
 
 logger = logging.getLogger(__name__)
@@ -303,40 +304,29 @@ async def view_products(
     if warehouse is not None and isinstance(warehouse, str) and warehouse.lower() == 'true':
         base_statement = base_statement.where(Product.is_warehouse_product == True)
 
-    # Apply search filter at database level (case-insensitive)
-    search_string = await search_term_for(db, search_string)  # a scanned batch barcode finds its product
-    if search_string and search_string.strip():
-        search_pattern = f"%{search_string.strip()}%"
-        base_statement = base_statement.where(
-            or_(
-                Product.name.ilike(search_pattern),
-                Product.barcode.ilike(search_pattern),
-                Product.sku.ilike(search_pattern)
-            )
-        )
-
     # Get total count (efficient using count query)
-    count_statement = select(Product.id)
+    count_scope = []
     if branches:
-        count_statement = count_statement.where(Product.branch == branches)
+        count_scope.append(Product.branch == branches)
     # Apply warehouse filter to count statement
     if warehouse and warehouse.lower() == 'true':
-        count_statement = count_statement.where(Product.is_warehouse_product == True)
-    if search_string and search_string.strip():
-        search_pattern = f"%{search_string.strip()}%"
-        count_statement = count_statement.where(
-            or_(
-                Product.name.ilike(search_pattern),
-                Product.barcode.ilike(search_pattern),
-                Product.sku.ilike(search_pattern)
-            )
-        )
-    
+        count_scope.append(Product.is_warehouse_product == True)
+    count_statement = select(Product.id).where(*count_scope)
+
+    # Apply search filter at database level (any word order; spelling fallback)
+    search_string = await search_term_for(db, search_string)  # a scanned batch barcode finds its product
+    search = await product_search(db, search_string, Product.name, code_cols=[Product.barcode, Product.sku],
+                                  scope=count_scope)
+    if search:
+        base_statement = base_statement.where(search.condition)
+        count_statement = count_statement.where(search.condition)
+
     count_result = await db.execute(count_statement)
     total_count = len(count_result.scalars().all())
 
     # Apply pagination at database level (order by created_at DESC to show newest last)
-    statement = base_statement.order_by(Product.created_at.asc()).offset(skip).limit(limit)
+    order = search.order(Product.created_at.asc()) if search else (Product.created_at.asc(),)
+    statement = base_statement.order_by(*order).offset(skip).limit(limit)
 
     # Execute query
     result = await db.execute(statement)

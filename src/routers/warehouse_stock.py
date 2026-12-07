@@ -18,6 +18,7 @@ from ..services.product_mirror import mirror_batch_line
 from ..services.product_service import ProductService
 from ..auth.session_auth import get_current_user_from_session
 from ..utils.batch_barcode import search_term_for
+from ..utils.product_search import product_search
 from .stock import label_zpl
 from sqlmodel import select
 from decimal import Decimal
@@ -373,38 +374,23 @@ async def view_stock(
     )
 
     search = await search_term_for(db, search)  # a scanned batch barcode finds its product
-    if search and search.strip():
-        search_pattern = f"%{search.strip()}%"
-        base_statement = base_statement.where(
-            or_(
-                Product.name.ilike(search_pattern),
-                Product.barcode.ilike(search_pattern),
-                Product.article_no.ilike(search_pattern),
-                Product.sku.ilike(search_pattern)
-            )
-        )
+    scope = [Product.is_warehouse_product == True, Product.warehouse_stock > 0]
+    found = await product_search(db, search, Product.name,
+                                 code_cols=[Product.barcode, Product.article_no, Product.sku], scope=scope)
+    if found:
+        base_statement = base_statement.where(found.condition)
 
     # Get total count - only warehouse products with stock > 0
-    count_statement = select(Product.id).where(
-        Product.is_warehouse_product == True,
-        Product.warehouse_stock > 0
-    )
-    if search and search.strip():
-        search_pattern = f"%{search.strip()}%"
-        count_statement = count_statement.where(
-            or_(
-                Product.name.ilike(search_pattern),
-                Product.barcode.ilike(search_pattern),
-                Product.article_no.ilike(search_pattern),
-                Product.sku.ilike(search_pattern)
-            )
-        )
+    count_statement = select(Product.id).where(*scope)
+    if found:
+        count_statement = count_statement.where(found.condition)
 
     count_result = await db.execute(count_statement)
     total_count = len(count_result.scalars().all())
 
     # Apply pagination
-    statement = base_statement.order_by(Product.created_at.desc()).offset(skip).limit(limit)
+    order = found.order(Product.created_at.desc()) if found else (Product.created_at.desc(),)
+    statement = base_statement.order_by(*order).offset(skip).limit(limit)
     result = await db.execute(statement)
     products = result.fetchall()
 

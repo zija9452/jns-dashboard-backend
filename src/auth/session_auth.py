@@ -1,6 +1,6 @@
 from fastapi import Request, HTTPException, status, Depends
 from ..models.user import User
-from ..utils.session import get_session_by_token
+from ..utils.session import get_session_by_token, extend_session
 from ..database.database import get_db
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
@@ -22,6 +22,9 @@ async def get_current_user_from_session(request: Request, db: AsyncSession = Dep
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid session"
         )
+
+    # Activity keeps the session alive: its end moves 10 hours past this request
+    await extend_session(session, db)
 
     # Get user associated with session with role loaded eagerly
     from sqlalchemy.orm import selectinload

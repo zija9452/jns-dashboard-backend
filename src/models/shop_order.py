@@ -1,5 +1,5 @@
 from sqlmodel import SQLModel, Field
-from typing import Optional
+from typing import List, Optional
 from datetime import datetime
 import uuid
 from enum import Enum
@@ -91,6 +91,11 @@ class ShopOrderCreate(SQLModel):
     product_id: uuid.UUID
     quantity_ordered: int
     note: Optional[str] = Field(default=None, max_length=255)
+
+
+class ShopOrderBulkCreate(SQLModel):
+    """The whole Order List from the Stock Order page, sent together."""
+    items: List[ShopOrderCreate]
 
 
 class ShopOrderUpdate(SQLModel):

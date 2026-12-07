@@ -105,6 +105,7 @@ from ..services.stock_service import StockService
 from ..services.shop_transfer import TRANSFER_LOCATIONS, TRANSFER_OUT, transfer_label
 from ..auth.session_auth import get_current_user_from_session, admin_required_from_session, cashier_required_from_session, employee_required_from_session, admin_cashier_employee_required_from_session, admin_cashier_employee_production_required_from_session, warehouse_required_from_session
 from ..utils.batch_barcode import search_term_for
+from ..utils.product_search import product_search
 from ..models.batch import Batch, BatchVendor, ProductBatch
 from ..models.warehouse_vendor import WarehouseVendor
 from ..services.batch_service import line_ranges, line_label
@@ -175,40 +176,28 @@ async def view_stock(
     ).where(Product.stock_level > 0)
 
     # Apply branch filter
+    scope = [Product.stock_level > 0]
     if branches:
         base_statement = base_statement.where(Product.branch == branches)
+        scope.append(Product.branch == branches)
 
-    # Apply search filter
+    # Apply search filter (any word order; spelling fallback)
     search_string = await search_term_for(db, search_string)  # a scanned batch barcode finds its product
-    if search_string and search_string.strip():
-        search_pattern = f"%{search_string.strip()}%"
-        base_statement = base_statement.where(
-            or_(
-                Product.name.ilike(search_pattern),
-                Product.barcode.ilike(search_pattern),
-                Product.sku.ilike(search_pattern)
-            )
-        )
+    search = await product_search(db, search_string, Product.name, code_cols=[Product.barcode, Product.sku], scope=scope)
+    if search:
+        base_statement = base_statement.where(search.condition)
 
     # Get total count
-    count_statement = select(func.count(Product.id)).where(Product.stock_level > 0)
-    if branches:
-        count_statement = count_statement.where(Product.branch == branches)
-    if search_string and search_string.strip():
-        search_pattern = f"%{search_string.strip()}%"
-        count_statement = count_statement.where(
-            or_(
-                Product.name.ilike(search_pattern),
-                Product.barcode.ilike(search_pattern),
-                Product.sku.ilike(search_pattern)
-            )
-        )
+    count_statement = select(func.count(Product.id)).where(*scope)
+    if search:
+        count_statement = count_statement.where(search.condition)
 
     count_result = await db.execute(count_statement)
     total_count = count_result.scalar() or 0
 
     # Apply pagination and sorting
-    statement = base_statement.order_by(Product.name).offset(skip).limit(limit)
+    order = search.order(Product.name) if search else (Product.name,)
+    statement = base_statement.order_by(*order).offset(skip).limit(limit)
 
     # Execute query
     result = await db.execute(statement)
@@ -420,10 +409,13 @@ async def search_stock_lines(
         term = await search_term_for(db, search)  # a typed batch barcode finds its product
         if not term or len(term.strip()) < 2:
             return {"lines": []}
-        statement = select(Product).where(or_(Product.name.ilike(f"%{term.strip()}%"), Product.barcode == term.strip()))
+        scope = [Product.is_warehouse_product == True] if warehouse else []  # noqa: E712
+        search = await product_search(db, term, Product.name, code_exact_cols=[Product.barcode], scope=scope)
+        statement = select(Product).where(search.condition)
     if warehouse:
         statement = statement.where(Product.is_warehouse_product == True)  # noqa: E712
-    products = (await db.execute(statement.order_by(Product.name).limit(limit))).scalars().all()
+    order = search.order(Product.name) if not (code and code.strip()) else (Product.name,)
+    products = (await db.execute(statement.order_by(*order).limit(limit))).scalars().all()
     if not products:
         return {"lines": []}
 
@@ -478,11 +470,14 @@ async def search_stock(
     statement = select(Product)
 
     # Apply filters
-    if branches:
-        statement = statement.where(Product.branch == branches)
+    scope = [Product.branch == branches] if branches else []
+    statement = statement.where(*scope)
     search_string = await search_term_for(db, search_string)  # a scanned batch barcode finds its product
-    if search_string:
-        statement = statement.where(Product.name.ilike(f"%{search_string}%"))
+    search = await product_search(db, search_string, Product.name, scope=scope)
+    if search:
+        statement = statement.where(search.condition)
+        if search.rank is not None:
+            statement = statement.order_by(search.rank.desc())
 
     # Execute query
     result = await db.execute(statement)

@@ -29,6 +29,7 @@ from .cash_deposit import _delete_cloudinary as delete_proof_cloudinary
 from ..utils.firestore_signals import publish_signals, PAYMENTS_REVIEW_SIGNAL, PAYMENTS_CASHIER_SIGNAL
 from ..auth.session_auth import get_current_user_from_session, admin_required_from_session, cashier_required_from_session, employee_required_from_session, admin_cashier_employee_required_from_session
 from ..utils.batch_barcode import search_term_for
+from ..utils.product_search import product_search
 from ..models.batch import ProductBatch
 from ..services.batch_service import product_batch_label
 
@@ -533,8 +534,12 @@ async def delete_walkin_invoice(
     db: AsyncSession = Depends(get_db)
 ):
     """
-    Delete walk-in invoice by ID
-    This will restore the inventory quantities that were decreased when the invoice was created
+    Delete walk-in invoice by ID. Undoes everything the sale did, in one transaction:
+    - stock back (product and batch),
+    - the sale's stock entries (type SALE, ref = invoice no) removed, so stock reports match,
+    - the amount taken out of that day's Daily Cash (same column the sale added to),
+    - its payment proofs (pay slips) removed.
+    A bill with a refund cannot be deleted (delete the refund first).
     """
     try:
         invoice_uuid = uuid.UUID(invoice_id)
@@ -544,7 +549,7 @@ async def delete_walkin_invoice(
             detail="Invalid invoice ID format"
         )
 
-    statement = select(Invoice).where(Invoice.id == invoice_uuid)
+    statement = select(Invoice).where(Invoice.id == invoice_uuid).with_for_update()
     result = await db.execute(statement)
     invoice = result.scalar_one_or_none()
 
@@ -554,43 +559,91 @@ async def delete_walkin_invoice(
             detail="Invoice not found"
         )
 
-    # Restore inventory by increasing stock levels
+    from ..models.refund import Refund
+    refund_count = (await db.execute(
+        select(func.count()).select_from(Refund).where(Refund.invoice_id == invoice.id)
+    )).scalar() or 0
+    if refund_count:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{invoice.invoice_no} has a refund. Delete the refund first."
+        )
+
     try:
-        items_data = json.loads(invoice.items)
-        for item in items_data:
-            product_name = item.get('product_name')
+        # 1. Stock back: by product id (name for old bills without it)
+        for item in json.loads(invoice.items or "[]"):
             quantity_sold = item.get('quantity', 0)
+            if not quantity_sold:
+                continue
+            product = None
+            if item.get('product_id'):
+                try:
+                    product = await db.get(Product, uuid.UUID(str(item['product_id'])))
+                except ValueError:
+                    product = None
+            if product is None and item.get('product_name'):
+                product = (await db.execute(
+                    select(Product).where(Product.name == item['product_name'])
+                )).scalar_one_or_none()
+            if product is None:
+                logging.warning(f"Delete {invoice.invoice_no}: product '{item.get('product_name')}' not found, stock not restored")
+                continue
+            product.stock_level += quantity_sold
+            db.add(product)
+            # A batch sale goes back into that batch
+            if item.get('product_batch_id'):
+                product_batch = await db.get(ProductBatch, uuid.UUID(str(item['product_batch_id'])))
+                if product_batch:
+                    product_batch.stock_level = (product_batch.stock_level or 0) + quantity_sold
+                    db.add(product_batch)
 
-            if product_name and quantity_sold:
-                # Find and update the product
-                product_result = await db.execute(select(Product).where(Product.name == product_name))
-                product = product_result.scalar_one_or_none()
+        # 2. The sale's stock entries
+        from sqlalchemy import delete as sa_delete
+        await db.execute(sa_delete(StockEntry).where(
+            StockEntry.ref == invoice.invoice_no, StockEntry.type == StockEntryType.SALE
+        ))
 
-                if product:
-                    # Increase stock level by the sold amount
-                    product.stock_level += quantity_sold
-                    # A batch sale goes back into that batch
-                    if item.get('product_batch_id'):
-                        product_batch = await db.get(ProductBatch, uuid.UUID(str(item['product_batch_id'])))
-                        if product_batch:
-                            product_batch.stock_level = (product_batch.stock_level or 0) + quantity_sold
-                            db.add(product_batch)
-                    await db.commit()
+        # 3. Daily Cash: same date and column the sale added to (see create)
+        amount = Decimal(str(invoice.amount_paid or 0))
+        if amount > 0 and invoice.payment_date:
+            pay_date = invoice.payment_date.date() if hasattr(invoice.payment_date, 'date') else invoice.payment_date
+            daily_cash = (await db.execute(
+                select(DailyCash).where(DailyCash.date == pay_date).with_for_update()
+            )).scalar_one_or_none()
+            if daily_cash:
+                column = {
+                    'easypaisa zohaib': 'easypaisa_zohaib_sales',
+                    'easypaisa yasir': 'easypaisa_yasir_sales',
+                    'faysal bank': 'bank_sales',
+                }.get((invoice.payment_method or 'cash').lower(), 'cash_sales')
+                current = Decimal(str(getattr(daily_cash, column) or 0))
+                if current < amount or Decimal(str(daily_cash.total_sales or 0)) < amount:
+                    logging.warning(f"Delete {invoice.invoice_no}: daily cash {pay_date} {column} {current} < {amount}, set to 0")
+                setattr(daily_cash, column, max(Decimal("0"), current - amount))
+                daily_cash.total_sales = max(Decimal("0"), Decimal(str(daily_cash.total_sales or 0)) - amount)
+                daily_cash.updated_at = date.today()
+                db.add(daily_cash)
+
+        # 4. Payment proofs of the bill; their screenshots are removed after commit
+        proof_image_ids = await delete_invoice_proofs(db, invoice.id)
+
+        await db.delete(invoice)
+        await db.commit()
     except Exception as e:
-        logging.error(f"Error restoring inventory for invoice {invoice_id}: {str(e)}")
+        await db.rollback()
+        logging.error(f"Error deleting walk-in invoice {invoice_id}: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Invoice could not be deleted; nothing was changed"
+        )
 
-    # Payment proofs of the bill go too; their screenshots are removed after commit
-    proof_image_ids = await delete_invoice_proofs(db, invoice.id)
-
-    await db.delete(invoice)
-    await db.commit()
     if proof_image_ids is not None:
         await delete_proof_cloudinary(proof_image_ids)
         await publish_signals(PAYMENTS_REVIEW_SIGNAL, PAYMENTS_CASHIER_SIGNAL)
 
     return {
         "success": True,
-        "message": "Invoice deleted successfully and inventory restored"
+        "message": "Invoice deleted: stock, stock entries and daily cash restored"
     }
 
 
@@ -909,27 +962,22 @@ async def get_products_for_sales(
     Get products for salesman to select from during sales
     Allows filtering by name, barcode, etc.
     """
-    statement = select(Product)
-
-    # Apply search filters
-    search_term = await search_term_for(db, search_term)  # a scanned batch barcode finds its product
-    if search_term:
-        search_lower = search_term.lower()
-        statement = statement.where(
-            (Product.name.ilike(f"%{search_lower}%")) |
-            (Product.barcode.ilike(f"%{search_lower}%")) |
-            (Product.sku.ilike(f"%{search_lower}%"))
-        )
-
+    # Only include products with stock available
+    scope = [Product.stock_level > 0]
     barcode = await search_term_for(db, barcode)  # a scanned batch barcode finds its product
     if barcode:
-        statement = statement.where(Product.barcode == barcode)
+        scope.append(Product.barcode == barcode)
+    statement = select(Product).where(*scope)
 
-    # Only include products with stock available
-    statement = statement.where(Product.stock_level > 0)
+    # Apply search filters (any word order; spelling fallback)
+    search_term = await search_term_for(db, search_term)  # a scanned batch barcode finds its product
+    search = await product_search(db, search_term, Product.name, code_cols=[Product.barcode, Product.sku], scope=scope)
+    if search:
+        statement = statement.where(search.condition)
 
     # Apply limit and ordering
-    statement = statement.limit(limit).order_by(Product.name.asc())
+    order = search.order(Product.name.asc()) if search else (Product.name.asc(),)
+    statement = statement.limit(limit).order_by(*order)
 
     result = await db.execute(statement)
     products = result.scalars().all()

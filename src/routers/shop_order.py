@@ -8,15 +8,39 @@ from datetime import datetime
 from ..database.database import get_db
 from ..models.user import User
 from ..models.product import Product
-from ..models.shop_order import ShopOrder, ShopOrderStatus, ShopOrderCreate, ShopOrderApprovalStatus, ShopOrderReview, ShopOrderSeenByUser, ShopOrderApprovalSeenByUser
+from ..models.shop_order import ShopOrder, ShopOrderStatus, ShopOrderCreate, ShopOrderBulkCreate, ShopOrderApprovalStatus, ShopOrderReview, ShopOrderSeenByUser, ShopOrderApprovalSeenByUser
 from ..auth.session_auth import strict_admin_required_from_session, employee_production_required_from_session
 from ..utils.firestore_signals import publish_signal
+from ..utils.product_search import product_search
 
 router = APIRouter()
 
 # Matches the "Short Stock" threshold used on the dashboard (salesview/dashboard/stats)
 # so the counts on the dashboard cards and this list stay in sync.
 SHORT_STOCK_THRESHOLD = 5
+
+# Most products one Order List can send at once.
+MAX_BULK_ITEMS = 200
+
+
+def _open_order_conditions():
+    """An order still on its way: not rejected, not delivered, not cancelled."""
+    return [
+        ShopOrder.approval_status != ShopOrderApprovalStatus.REJECTED,
+        ShopOrder.status.in_([ShopOrderStatus.PENDING, ShopOrderStatus.IN_PRODUCTION]),
+    ]
+
+
+async def _pending_qty(db: AsyncSession, product_ids) -> dict:
+    """Units already ordered and still open, per product (for the duplicate warning)."""
+    if not product_ids:
+        return {}
+    rows = await db.execute(
+        select(ShopOrder.product_id, func.sum(ShopOrder.quantity_ordered))
+        .where(ShopOrder.product_id.in_(product_ids), *_open_order_conditions())
+        .group_by(ShopOrder.product_id)
+    )
+    return {pid: int(qty or 0) for pid, qty in rows.all()}
 
 
 @router.get("/stock-list")
@@ -47,9 +71,9 @@ async def get_stock_list(
         conditions.append(and_(Product.stock_level > 0, Product.stock_level < SHORT_STOCK_THRESHOLD))
     # filter == "all" -> no stock condition
 
-    if search_string and search_string.strip():
-        pattern = f"%{search_string.strip()}%"
-        conditions.append(or_(Product.name.ilike(pattern), Product.barcode.ilike(pattern)))
+    search = await product_search(db, search_string, Product.name, code_cols=[Product.barcode], scope=conditions)
+    if search:
+        conditions.append(search.condition)
 
     count_statement = select(func.count(Product.id))
     statement = select(
@@ -66,9 +90,11 @@ async def get_stock_list(
     count_result = await db.execute(count_statement)
     total_count = count_result.scalar() or 0
 
-    statement = statement.order_by(Product.name).offset(skip).limit(limit)
+    order = search.order(Product.name) if search else (Product.name,)
+    statement = statement.order_by(*order).offset(skip).limit(limit)
     result = await db.execute(statement)
     rows = result.fetchall()
+    pending = await _pending_qty(db, [row[0] for row in rows])
 
     data = [
         {
@@ -77,6 +103,7 @@ async def get_stock_list(
             "barcode": row[2] or "",
             "category": row[3] or "",
             "stock": row[4],
+            "pending_qty": pending.get(row[0], 0),
         }
         for row in rows
     ]
@@ -136,6 +163,75 @@ async def create_shop_order(
         "success": True,
         "id": str(shop_order.id),
         "message": f"Order request sent for approval: {order_data.quantity_ordered} unit(s) of {product.name}"
+    }
+
+
+@router.post("/create-bulk")
+async def create_shop_orders_bulk(
+    order_data: ShopOrderBulkCreate,
+    current_user: User = Depends(employee_production_required_from_session()),
+    db: AsyncSession = Depends(get_db)
+):
+    """Send the whole Order List at once. Each product becomes its own order line
+    (approval stays per product). All or nothing: one bad line saves nothing."""
+    items = order_data.items or []
+    if not items:
+        raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail="The order list is empty")
+    if len(items) > MAX_BULK_ITEMS:
+        raise HTTPException(
+            status_code=http_status.HTTP_400_BAD_REQUEST,
+            detail=f"Send at most {MAX_BULK_ITEMS} products at once"
+        )
+
+    seen = set()
+    for item in items:
+        if item.quantity_ordered <= 0:
+            raise HTTPException(
+                status_code=http_status.HTTP_400_BAD_REQUEST,
+                detail="Order quantity must be greater than zero"
+            )
+        if item.product_id in seen:
+            raise HTTPException(
+                status_code=http_status.HTTP_400_BAD_REQUEST,
+                detail="The same product is in the list twice"
+            )
+        seen.add(item.product_id)
+
+    result = await db.execute(select(Product).where(Product.id.in_(seen)))
+    products = {p.id: p for p in result.scalars().all()}
+    missing = [str(pid) for pid in seen if pid not in products]
+    if missing:
+        raise HTTPException(
+            status_code=http_status.HTTP_404_NOT_FOUND,
+            detail="Some products in the list no longer exist. Remove them and send again."
+        )
+
+    total_units = 0
+    for item in items:
+        product = products[item.product_id]
+        note = item.note.strip() if item.note and item.note.strip() else None
+        db.add(ShopOrder(
+            product_id=product.id,
+            product_name=product.name,
+            barcode=product.barcode,
+            category=product.category,
+            stock_at_order_time=product.stock_level,
+            quantity_ordered=item.quantity_ordered,
+            note=note,
+            status=ShopOrderStatus.PENDING,
+            approval_status=ShopOrderApprovalStatus.PENDING_APPROVAL,
+            created_by=current_user.id,
+        ))
+        total_units += item.quantity_ordered
+    await db.commit()
+
+    await publish_signal("shop_order_approval")
+
+    return {
+        "success": True,
+        "count": len(items),
+        "units": total_units,
+        "message": f"Order list sent for approval: {len(items)} product(s), {total_units} unit(s)"
     }
 
 
@@ -215,9 +311,9 @@ async def get_approval_orders(
     if filter != "all":
         target_status = target_status_map.get(filter, ShopOrderApprovalStatus.PENDING_APPROVAL)
         conditions.append(ShopOrder.approval_status == target_status)
-    if search_string and search_string.strip():
-        pattern = f"%{search_string.strip()}%"
-        conditions.append(or_(ShopOrder.product_name.ilike(pattern), ShopOrder.barcode.ilike(pattern)))
+    search = await product_search(db, search_string, ShopOrder.product_name, code_cols=[ShopOrder.barcode], scope=conditions)
+    if search:
+        conditions.append(search.condition)
 
     count_statement = select(func.count(ShopOrder.id))
     statement = select(ShopOrder, Product.stock_level).outerjoin(Product, ShopOrder.product_id == Product.id)
@@ -228,7 +324,8 @@ async def get_approval_orders(
     count_result = await db.execute(count_statement)
     total_count = count_result.scalar() or 0
 
-    statement = statement.order_by(ShopOrder.created_at.desc()).offset(skip).limit(limit)
+    order = search.order(ShopOrder.created_at.desc()) if search else (ShopOrder.created_at.desc(),)
+    statement = statement.order_by(*order).offset(skip).limit(limit)
     result = await db.execute(statement)
     rows = result.all()
 
@@ -392,16 +489,16 @@ async def get_shop_orders(
     skip = (page - 1) * limit
 
     conditions = [ShopOrder.approval_status == ShopOrderApprovalStatus.APPROVED]
-    if search_string and search_string.strip():
-        pattern = f"%{search_string.strip()}%"
-        conditions.append(or_(ShopOrder.product_name.ilike(pattern), ShopOrder.barcode.ilike(pattern)))
-
     if order_status:
         try:
             status_enum = ShopOrderStatus(order_status.upper())
             conditions.append(ShopOrder.status == status_enum)
         except ValueError:
             pass
+
+    search = await product_search(db, search_string, ShopOrder.product_name, code_cols=[ShopOrder.barcode], scope=conditions)
+    if search:
+        conditions.append(search.condition)
 
     count_statement = select(func.count(ShopOrder.id))
     statement = select(ShopOrder, Product.stock_level).outerjoin(Product, ShopOrder.product_id == Product.id)
@@ -412,7 +509,8 @@ async def get_shop_orders(
     count_result = await db.execute(count_statement)
     total_count = count_result.scalar() or 0
 
-    statement = statement.order_by(ShopOrder.created_at.desc()).offset(skip).limit(limit)
+    order = search.order(ShopOrder.created_at.desc()) if search else (ShopOrder.created_at.desc(),)
+    statement = statement.order_by(*order).offset(skip).limit(limit)
     result = await db.execute(statement)
     rows = result.all()
 

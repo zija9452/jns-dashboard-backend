@@ -45,7 +45,12 @@ class PaymentProof(SQLModel, table=True):
     reviewed_by: Optional[uuid.UUID] = Field(default=None, foreign_key="users.id")
     reviewed_at: Optional[datetime] = None
     reject_reason: Optional[str] = Field(default=None, max_length=500)
-    notes: Optional[str] = Field(default=None, max_length=500)  # reviewer comment, saved with approve / reject
+    notes: Optional[str] = Field(default=None, max_length=500)  # Admin / Sales comment, saved with approve / reject
+    # Cashier comment (issue 4), maker-checker: open while not sent for checking
+    # (MISSING) or sent back (REJECTED); locked while PENDING and once APPROVED
+    cashier_comment: Optional[str] = Field(default=None, max_length=500)
+    cashier_comment_by: Optional[uuid.UUID] = Field(default=None, foreign_key="users.id")
+    cashier_comment_at: Optional[datetime] = None
     branch: str = Field(max_length=100, default_factory=current_branch_name, index=True)
 
 
@@ -62,6 +67,10 @@ class PaymentProofImage(SQLModel, table=True):
 class PaymentProofReject(SQLModel):
     reason: str
     notes: Optional[str] = None  # optional reviewer comment
+
+
+class PaymentProofCashierComment(SQLModel):
+    comment: str
 
 
 class PaymentProofApprove(SQLModel):

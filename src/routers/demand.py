@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 DEMAND_IMAGE_FOLDER = "demands"  # Cloudinary: european-sports/demands/
 DEMAND_IMAGE_MAX_BYTES = 5 * 1024 * 1024
 DEMAND_IMAGE_TYPES = ["image/jpeg", "image/jpg", "image/png", "image/webp"]
+DEMAND_IMAGE_MAX_COUNT = 5  # pictures per demand
 
 
 def _clean_image_url(value: Optional[str]) -> Optional[str]:
@@ -34,6 +35,29 @@ def _clean_image_url(value: Optional[str]) -> Optional[str]:
             detail="Invalid picture - upload it again"
         )
     return value
+
+
+def _clean_image_urls(values) -> list:
+    """Validate a list of demand picture URLs: blanks dropped, duplicates
+    removed (order kept), max DEMAND_IMAGE_MAX_COUNT."""
+    if values is None:
+        return []
+    if not isinstance(values, list):
+        raise HTTPException(
+            status_code=http_status.HTTP_400_BAD_REQUEST,
+            detail="image_urls must be a list"
+        )
+    cleaned = []
+    for value in values:
+        url = _clean_image_url(value if isinstance(value, str) else None)
+        if url and url not in cleaned:
+            cleaned.append(url)
+    if len(cleaned) > DEMAND_IMAGE_MAX_COUNT:
+        raise HTTPException(
+            status_code=http_status.HTTP_400_BAD_REQUEST,
+            detail=f"Maximum {DEMAND_IMAGE_MAX_COUNT} pictures per demand"
+        )
+    return cleaned
 
 
 async def _delete_demand_image(image_url: Optional[str]):
@@ -80,7 +104,7 @@ async def upload_demand_image(
     current_user: User = Depends(employee_sales_required_from_session()),
 ):
     """Upload an (optional) demand picture to Cloudinary; the returned URL is
-    sent with /create or /update as image_url."""
+    sent with /create or /update inside image_urls."""
     if file.content_type not in DEMAND_IMAGE_TYPES:
         raise HTTPException(
             status_code=http_status.HTTP_400_BAD_REQUEST,
@@ -144,7 +168,7 @@ async def create_demand(
         category=demand_data.category.strip(),
         customer_name=demand_data.customer_name.strip() if demand_data.customer_name else None,
         customer_phone=demand_data.customer_phone.strip() if demand_data.customer_phone else None,
-        image_url=_clean_image_url(demand_data.image_url),
+        image_urls=_clean_image_urls(demand_data.image_urls),
         created_by=current_user.id,
     )
     db.add(demand)
@@ -203,7 +227,7 @@ async def get_demands(
             "category": demand.category or "",
             "customer_name": demand.customer_name or "",
             "customer_phone": demand.customer_phone or "",
-            "image_url": demand.image_url or "",
+            "image_urls": list(demand.image_urls or []),
             "created_at": demand.created_at.isoformat(),
         }
         for demand in demands
@@ -658,19 +682,21 @@ async def update_demand(
         value = (request_data.get("customer_phone") or "").strip()
         demand.customer_phone = value or None
 
-    # Picture: new URL = replace, "" / null = remove. The old one leaves
-    # Cloudinary only after the change is committed.
-    old_image_url = None
-    if "image_url" in request_data:
-        new_image_url = _clean_image_url(request_data.get("image_url"))
-        if new_image_url != demand.image_url:
-            old_image_url = demand.image_url
-            demand.image_url = new_image_url
+    # Pictures: image_urls is the full final list (kept + newly uploaded).
+    # Pictures dropped from it leave Cloudinary only after the commit.
+    removed_image_urls = []
+    if "image_urls" in request_data:
+        new_image_urls = _clean_image_urls(request_data.get("image_urls"))
+        old_image_urls = list(demand.image_urls or [])
+        if new_image_urls != old_image_urls:
+            removed_image_urls = [url for url in old_image_urls if url not in new_image_urls]
+            demand.image_urls = new_image_urls  # new list object -> JSONB change is saved
 
     demand.updated_at = datetime.now()
     await db.commit()
     await db.refresh(demand)
-    await _delete_demand_image(old_image_url)
+    for url in removed_image_urls:
+        await _delete_demand_image(url)
 
     return {
         "success": True,
@@ -679,7 +705,7 @@ async def update_demand(
         "category": demand.category or "",
         "customer_name": demand.customer_name or "",
         "customer_phone": demand.customer_phone or "",
-        "image_url": demand.image_url or "",
+        "image_urls": list(demand.image_urls or []),
     }
 
 
@@ -712,9 +738,10 @@ async def delete_demand(
             detail="Demand not found"
         )
 
-    image_url = demand.image_url
+    image_urls = list(demand.image_urls or [])
     await db.delete(demand)
     await db.commit()
-    await _delete_demand_image(image_url)
+    for url in image_urls:
+        await _delete_demand_image(url)
 
     return {"success": True, "message": "Demand deleted successfully"}

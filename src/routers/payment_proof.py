@@ -22,7 +22,7 @@ from ..database.database import get_db
 from ..models.user import User
 from ..models.cash_deposit import CashDeposit
 from ..models.payment_proof import (
-    PaymentProof, PaymentProofApprove, PaymentProofImage, PaymentProofReject, is_online_method,
+    PaymentProof, PaymentProofApprove, PaymentProofCashierComment, PaymentProofImage, PaymentProofReject, is_online_method,
     PROOF_MISSING, PROOF_PENDING, PROOF_APPROVED, PROOF_REJECTED, SOURCE_CUSTOMIZED,
 )
 from ..services.cloudinary_service import CloudinaryService
@@ -131,6 +131,13 @@ async def _get_images(db: AsyncSession, proof_ids: List[UUID]) -> dict:
     return images
 
 
+def _cashier_comment_editable(proof: PaymentProof) -> bool:
+    """Maker-checker: the cashier can change it until the pay slip is sent for checking
+    (MISSING) and when it comes back (REJECTED). PENDING (being checked) and APPROVED
+    are locked."""
+    return proof.status in (PROOF_MISSING, PROOF_REJECTED)
+
+
 def _serialize_proof(proof: PaymentProof, images: List[PaymentProofImage], names: dict) -> dict:
     return {
         "type": proof.source,
@@ -151,6 +158,10 @@ def _serialize_proof(proof: PaymentProof, images: List[PaymentProofImage], names
         "reviewed_at": proof.reviewed_at.isoformat() if proof.reviewed_at else None,
         "reject_reason": proof.reject_reason,
         "notes": proof.notes,
+        "cashier_comment": proof.cashier_comment,
+        "cashier_comment_by_name": names.get(proof.cashier_comment_by) if proof.cashier_comment_by else None,
+        "cashier_comment_at": proof.cashier_comment_at.isoformat() if proof.cashier_comment_at else None,
+        "cashier_comment_editable": _cashier_comment_editable(proof),
         "branch": proof.branch,
         "images": [{"id": str(i.id), "file_url": i.file_url} for i in images],
     }
@@ -160,7 +171,7 @@ async def _proofs_response(db: AsyncSession, proofs: List[PaymentProof]) -> List
     images = await _get_images(db, [p.id for p in proofs])
     user_ids = set()
     for p in proofs:
-        user_ids |= {p.recorded_by, p.uploaded_by, p.reviewed_by}
+        user_ids |= {p.recorded_by, p.uploaded_by, p.reviewed_by, p.cashier_comment_by}
     names = await _user_names(db, user_ids)
     return [_serialize_proof(p, images.get(p.id, []), names) for p in proofs]
 
@@ -230,16 +241,21 @@ async def update_proof_images(
     proof_id: str,
     keep_image_ids: Optional[str] = Form(None, description="JSON list of existing image ids to keep (default: keep all)"),
     files: List[UploadFile] = File(default=[]),
+    cashier_comment: Optional[str] = Form(None, description="Cashier comment, saved (and locked) with the pay slips"),
     current_user: User = Depends(admin_cashier_employee_order_booker_required_from_session()),
     db: AsyncSession = Depends(get_db),
 ):
     """Add / remove pay slips of a MISSING, PENDING or REJECTED proof. With images it
     becomes PENDING (a rejected one is resubmitted, like a cash deposit), with none
-    MISSING. Anyone who records payments can upload."""
+    MISSING. Anyone who records payments can upload. The Save button sends the
+    cashier comment along, so slips and comment are saved together."""
     proof = await _get_proof_or_404(db, proof_id)
     initial_status = proof.status
     if proof.status not in (PROOF_MISSING, PROOF_PENDING, PROOF_REJECTED):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"{proof.status.title()} payment cannot be changed")
+    comment = (cashier_comment or "").strip()[:500]
+    if comment and not _cashier_comment_editable(proof):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cashier comment is locked")
 
     existing = (await _get_images(db, [proof.id])).get(proof.id, [])
     if keep_image_ids is None:
@@ -284,9 +300,15 @@ async def update_proof_images(
             proof.status = PROOF_MISSING
             proof.uploaded_by = None
             proof.uploaded_at = None
-        # Resubmitted: back in the review queue, the old reject is cleared (like deposits)
+        if comment:
+            if not _cashier_comment_editable(proof):
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Cashier comment is locked")
+            proof.cashier_comment = comment
+            proof.cashier_comment_by = current_user.id
+            proof.cashier_comment_at = datetime.now()
+        # Resubmitted: back in the review queue, the old reject is cleared (like deposits).
+        # The Admin / Sales comment (notes) stays on the record.
         proof.reject_reason = None
-        proof.notes = None
         proof.reviewed_by = None
         proof.reviewed_at = None
         db.add(proof)
@@ -300,6 +322,32 @@ async def update_proof_images(
     await db.refresh(proof)
     logger.info(f"Payment proof {proof.invoice_no}/{proof.payment_id} images updated by {current_user.username}")
     await publish_signals(PAYMENTS_REVIEW_SIGNAL, PAYMENTS_CASHIER_SIGNAL)  # missing <-> pending
+    return (await _proofs_response(db, [proof]))[0]
+
+
+@router.put("/{proof_id}/cashier-comment")
+async def save_cashier_comment(
+    proof_id: str,
+    body: PaymentProofCashierComment,
+    current_user: User = Depends(admin_cashier_employee_order_booker_required_from_session()),
+    db: AsyncSession = Depends(get_db),
+):
+    """Cashier's explanation of the pay slip (amount difference, mistake). Can be
+    changed while the pay slip is not attached or the payment was rejected; it locks
+    when the slip is attached (PENDING) and stays locked once approved."""
+    comment = (body.comment or "").strip()
+    if not comment:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Write the comment")
+    proof = await _get_proof_or_404(db, proof_id, lock=True)
+    if not _cashier_comment_editable(proof):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cashier comment is locked")
+    proof.cashier_comment = comment[:500]
+    proof.cashier_comment_by = current_user.id
+    proof.cashier_comment_at = datetime.now()
+    db.add(proof)
+    await db.commit()
+    await db.refresh(proof)
+    logger.info(f"Payment proof {proof.invoice_no}/{proof.payment_id} cashier comment by {current_user.username}")
     return (await _proofs_response(db, [proof]))[0]
 
 
@@ -317,7 +365,8 @@ async def approve_proof(
     if proof.status != PROOF_PENDING:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"{proof.status.title()} payment cannot be approved")
     proof.status = PROOF_APPROVED
-    proof.notes = ((body.notes if body else None) or "").strip()[:500] or None
+    # Empty box keeps the earlier Admin / Sales comment
+    proof.notes = ((body.notes if body else None) or "").strip()[:500] or proof.notes
     proof.reviewed_by = current_user.id
     proof.reviewed_at = datetime.now()
     db.add(proof)
@@ -347,7 +396,7 @@ async def reject_proof(
 
     proof.status = PROOF_REJECTED
     proof.reject_reason = reason[:500]
-    proof.notes = (body.notes or "").strip()[:500] or None
+    proof.notes = (body.notes or "").strip()[:500] or proof.notes  # empty box keeps the earlier one
     proof.reviewed_by = current_user.id
     proof.reviewed_at = datetime.now()
     db.add(proof)
