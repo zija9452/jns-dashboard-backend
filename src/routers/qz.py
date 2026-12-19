@@ -19,7 +19,7 @@ from cryptography.hazmat.primitives.asymmetric import padding
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
 
-from ..auth.session_auth import all_authenticated_from_session
+from ..auth.session_auth import get_current_user_from_session
 from ..models.user import User
 
 logger = logging.getLogger(__name__)
@@ -66,7 +66,8 @@ def _read_private_key():
 @router.post("/sign")
 async def sign_qz_request(
     body: SignRequest,
-    current_user: User = Depends(all_authenticated_from_session()),
+    # Any logged-in user, any role (now or future): signing only lets QZ print, no data access
+    current_user: User = Depends(get_current_user_from_session),
 ):
     key = _load_private_key()
     if key is None:
