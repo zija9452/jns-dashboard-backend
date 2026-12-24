@@ -216,7 +216,7 @@ async def get_demands(
     count_result = await db.execute(count_statement)
     total_count = count_result.scalar() or 0
 
-    statement = statement.order_by(Demand.created_at.desc()).offset(skip).limit(limit)
+    statement = statement.order_by(Demand.created_at.desc(), Demand.id).offset(skip).limit(limit)
     result = await db.execute(statement)
     demands = result.scalars().all()
 

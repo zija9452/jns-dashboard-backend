@@ -125,7 +125,7 @@ async def view_vendors(
     total_count = len(count_result.scalars().all())
 
     # Apply pagination at database level
-    statement = base_statement.offset(skip).limit(limit)
+    statement = base_statement.order_by(Vendor.created_at, Vendor.id).offset(skip).limit(limit)
 
     # Execute query
     result = await db.execute(statement)
@@ -520,7 +520,7 @@ async def get_all_vendor_payment_history(
             all_payments.append(payment_entry)
 
     # Sort by datetime (newest first)
-    all_payments.sort(key=lambda x: x.get("datetime", "") or "", reverse=True)
+    all_payments.sort(key=lambda x: (x.get("datetime", "") or "", x["vendor_id"]), reverse=True)
 
     # Apply pagination
     total = len(all_payments)

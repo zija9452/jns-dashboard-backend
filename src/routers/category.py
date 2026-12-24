@@ -131,7 +131,7 @@ async def get_categories(
     total_count = count_result.scalar_one()
 
     # Apply pagination and sorting
-    statement = base_statement.order_by(Category.name.asc()).offset(skip).limit(limit)
+    statement = base_statement.order_by(Category.name.asc(), Category.id).offset(skip).limit(limit)
     result = await db.execute(statement)
     categories = result.scalars().all()
 

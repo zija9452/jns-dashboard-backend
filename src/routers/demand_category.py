@@ -93,7 +93,7 @@ async def get_demand_categories(
     total_count = count_result.scalar_one()
 
     statement = base_statement.order_by(
-        DemandCategory.sort_order.asc(), DemandCategory.name.asc()
+        DemandCategory.sort_order.asc(), DemandCategory.name.asc(), DemandCategory.id
     ).offset(skip).limit(limit)
     result = await db.execute(statement)
     categories = result.scalars().all()

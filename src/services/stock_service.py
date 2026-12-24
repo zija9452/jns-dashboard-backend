@@ -77,7 +77,7 @@ class StockService:
         statement = select(StockEntry)
         if product_id:
             statement = statement.where(StockEntry.product_id == product_id)
-        statement = statement.offset(skip).limit(limit)
+        statement = statement.order_by(StockEntry.created_at, StockEntry.id).offset(skip).limit(limit)
         result = await db.execute(statement)
         return result.scalars().all()
 

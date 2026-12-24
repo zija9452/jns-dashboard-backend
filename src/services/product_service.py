@@ -257,7 +257,7 @@ class ProductService:
         """
         Get a list of products with pagination
         """
-        statement = select(Product).offset(skip).limit(limit)
+        statement = select(Product).order_by(Product.created_at, Product.id).offset(skip).limit(limit)
         result = await db.execute(statement)
         products = result.scalars().all()
         return products

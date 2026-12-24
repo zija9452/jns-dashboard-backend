@@ -197,7 +197,7 @@ async def view_stock(
 
     # Apply pagination and sorting
     order = search.order(Product.name) if search else (Product.name,)
-    statement = base_statement.order_by(*order).offset(skip).limit(limit)
+    statement = base_statement.order_by(*order, Product.id).offset(skip).limit(limit)
 
     # Execute query
     result = await db.execute(statement)

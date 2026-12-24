@@ -178,7 +178,7 @@ async def search_duplicate_bills(
 
 
     # Sort by payment_date descending (most recent first)
-    invoice_list.sort(key=lambda x: x.get('payment_date', ''), reverse=True)
+    invoice_list.sort(key=lambda x: (x.get('payment_date', ''), x['id']), reverse=True)
 
     # Apply pagination
     total_items = len(invoice_list)

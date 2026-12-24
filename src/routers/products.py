@@ -326,7 +326,8 @@ async def view_products(
 
     # Apply pagination at database level (order by created_at DESC to show newest last)
     order = search.order(Product.created_at.asc()) if search else (Product.created_at.asc(),)
-    statement = base_statement.order_by(*order).offset(skip).limit(limit)
+    # Many products share the same created_at: the id keeps every page in one fixed order
+    statement = base_statement.order_by(*order, Product.id).offset(skip).limit(limit)
 
     # Execute query
     result = await db.execute(statement)

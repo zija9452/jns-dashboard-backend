@@ -390,7 +390,7 @@ async def view_stock(
 
     # Apply pagination
     order = found.order(Product.created_at.desc()) if found else (Product.created_at.desc(),)
-    statement = base_statement.order_by(*order).offset(skip).limit(limit)
+    statement = base_statement.order_by(*order, Product.id).offset(skip).limit(limit)
     result = await db.execute(statement)
     products = result.fetchall()
 
@@ -573,7 +573,7 @@ async def get_warehouse_entries(
     total_count = len(count_result.scalars().all())
 
     # Apply pagination
-    statement = statement.order_by(StockEntry.created_at.desc()).offset(skip).limit(limit)
+    statement = statement.order_by(StockEntry.created_at.desc(), StockEntry.id).offset(skip).limit(limit)
     result = await db.execute(statement)
     entries = result.fetchall()
 

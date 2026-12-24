@@ -222,7 +222,7 @@ class SalesmanAttendanceService:
 
         statement = (
             statement
-            .order_by(SalesmanAttendance.attendance_date.desc(), Salesman.name)
+            .order_by(SalesmanAttendance.attendance_date.desc(), Salesman.name, SalesmanAttendance.id)
             .offset(skip)
             .limit(limit)
         )

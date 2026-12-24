@@ -73,5 +73,14 @@ class PaymentProofCashierComment(SQLModel):
     comment: str
 
 
+class PaymentMethodChange(SQLModel):
+    """One payment of a bill moved to another method (Admin / Sales)."""
+    invoice_no: str
+    payment_id: Optional[str] = None     # "id" of the entry in payments_history
+    payment_index: Optional[int] = None  # its position, for old payments saved without an id
+    old_method: str                      # what the user saw; a mismatch is refused
+    new_method: str
+
+
 class PaymentProofApprove(SQLModel):
     notes: Optional[str] = None  # optional reviewer comment

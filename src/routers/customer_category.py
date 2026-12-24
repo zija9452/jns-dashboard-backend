@@ -137,7 +137,7 @@ async def get_customer_categories(
     count_result = await db.execute(count_statement)
     total_count = len(count_result.scalars().all())
 
-    statement = base_statement.order_by(CustomerCategory.created_at).offset(skip).limit(limit)
+    statement = base_statement.order_by(CustomerCategory.created_at, CustomerCategory.id).offset(skip).limit(limit)
     result = await db.execute(statement)
     categories = result.scalars().all()
 

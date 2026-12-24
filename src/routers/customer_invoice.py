@@ -1401,7 +1401,7 @@ async def view_customer_order(
         statement = statement.where(*filters)
 
     # Apply pagination with ordering
-    statement = statement.order_by(CustomerInvoice.created_at.desc()).offset(skip).limit(limit)
+    statement = statement.order_by(CustomerInvoice.created_at.desc(), CustomerInvoice.id).offset(skip).limit(limit)
 
     result = await db.execute(statement)
     invoices = result.scalars().all()
@@ -2027,7 +2027,7 @@ async def get_customer_orders(
         sanitized_search = searchString.replace('%', '\\%').replace('_', '\\_')
         statement = statement.where(CustomerInvoice.items.ilike(f"%{sanitized_search}%"))
     
-    statement = statement.order_by(CustomerInvoice.created_at.desc()).offset(skip).limit(limit)
+    statement = statement.order_by(CustomerInvoice.created_at.desc(), CustomerInvoice.id).offset(skip).limit(limit)
 
     result = await db.execute(statement)
     invoices = result.scalars().all()

@@ -67,7 +67,7 @@ class SalesmanService:
         """
         Get a list of salesmen with pagination
         """
-        statement = select(Salesman).offset(skip).limit(limit)
+        statement = select(Salesman).order_by(Salesman.created_at, Salesman.id).offset(skip).limit(limit)
         result = await db.execute(statement)
         salesmen = result.scalars().all()
         return salesmen

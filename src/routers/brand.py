@@ -105,7 +105,7 @@ async def get_brands(
     total_count = count_result.scalar_one()
 
     # Apply pagination and sorting
-    statement = base_statement.order_by(Brand.name.asc()).offset(skip).limit(limit)
+    statement = base_statement.order_by(Brand.name.asc(), Brand.id).offset(skip).limit(limit)
     result = await db.execute(statement)
     brands = result.scalars().all()
 

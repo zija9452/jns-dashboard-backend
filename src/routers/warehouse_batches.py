@@ -345,7 +345,7 @@ async def list_vendor_bills(
 
     total = (await db.execute(select(func.count()).select_from(statement.subquery()))).scalar() or 0
     rows = (await db.execute(
-        statement.order_by(func.coalesce(BatchVendor.bill_date, Batch.batch_date).desc(), BatchVendor.created_at.desc())
+        statement.order_by(func.coalesce(BatchVendor.bill_date, Batch.batch_date).desc(), BatchVendor.created_at.desc(), BatchVendor.id)
         .offset((page - 1) * limit).limit(limit)
     )).all()
     stocked = await stocked_totals(db, [bv.id for bv, _, _ in rows])

@@ -723,7 +723,7 @@ async def get_walkin_invoices(
     total_count = len((await db.execute(count_statement)).scalars().all())
 
     # Apply pagination and ordering
-    statement = base_statement.offset(skip).limit(limit).order_by(Invoice.created_at.desc())
+    statement = base_statement.offset(skip).limit(limit).order_by(Invoice.created_at.desc(), Invoice.id)
 
     result = await db.execute(statement)
     invoices = result.scalars().all()

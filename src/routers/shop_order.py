@@ -90,7 +90,7 @@ async def get_stock_list(
     count_result = await db.execute(count_statement)
     total_count = count_result.scalar() or 0
 
-    order = search.order(Product.name) if search else (Product.name,)
+    order = search.order(Product.name, Product.id) if search else (Product.name, Product.id)
     statement = statement.order_by(*order).offset(skip).limit(limit)
     result = await db.execute(statement)
     rows = result.fetchall()
@@ -324,7 +324,7 @@ async def get_approval_orders(
     count_result = await db.execute(count_statement)
     total_count = count_result.scalar() or 0
 
-    order = search.order(ShopOrder.created_at.desc()) if search else (ShopOrder.created_at.desc(),)
+    order = search.order(ShopOrder.created_at.desc(), ShopOrder.id) if search else (ShopOrder.created_at.desc(), ShopOrder.id)
     statement = statement.order_by(*order).offset(skip).limit(limit)
     result = await db.execute(statement)
     rows = result.all()
@@ -509,7 +509,7 @@ async def get_shop_orders(
     count_result = await db.execute(count_statement)
     total_count = count_result.scalar() or 0
 
-    order = search.order(ShopOrder.created_at.desc()) if search else (ShopOrder.created_at.desc(),)
+    order = search.order(ShopOrder.created_at.desc(), ShopOrder.id) if search else (ShopOrder.created_at.desc(), ShopOrder.id)
     statement = statement.order_by(*order).offset(skip).limit(limit)
     result = await db.execute(statement)
     rows = result.all()

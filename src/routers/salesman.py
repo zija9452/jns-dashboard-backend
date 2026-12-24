@@ -84,7 +84,7 @@ async def view_salesmen(
     total_count = len(count_result.scalars().all())
 
     # Apply pagination at database level
-    statement = base_statement.offset(skip).limit(limit)
+    statement = base_statement.order_by(Salesman.created_at, Salesman.id).offset(skip).limit(limit)
 
     # Execute query
     result = await db.execute(statement)

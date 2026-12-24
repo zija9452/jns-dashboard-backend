@@ -42,7 +42,7 @@ async def get_users(
             )
         )
     
-    statement = statement.offset(skip).limit(limit)
+    statement = statement.order_by(User.created_at, User.id).offset(skip).limit(limit)
 
     result = await db.execute(statement)
     rows = result.all()

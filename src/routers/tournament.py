@@ -84,7 +84,7 @@ async def list_tournaments(
     total_count = count_result.scalar() or 0
 
     # Nearest-to-start first, so whatever's coming up soonest is at the top
-    statement = statement.order_by(Tournament.start_date.asc()).offset(skip).limit(limit)
+    statement = statement.order_by(Tournament.start_date.asc(), Tournament.id).offset(skip).limit(limit)
     result = await db.execute(statement)
     tournaments = result.scalars().all()
 

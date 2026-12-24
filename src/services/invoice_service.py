@@ -104,7 +104,7 @@ class InvoiceService:
         statement = select(Invoice)
         if customer_id:
             statement = statement.where(Invoice.customer_id == customer_id)
-        statement = statement.order_by(Invoice.created_at.desc()).offset(skip).limit(limit)
+        statement = statement.order_by(Invoice.created_at.desc(), Invoice.id).offset(skip).limit(limit)
         result = await db.execute(statement)
         invoices = result.scalars().all()
         return invoices

@@ -68,7 +68,7 @@ async def get_expense_types(
     total_count = len(count_result.scalars().all())
 
     # Apply pagination
-    statement = base_statement.offset(skip).limit(limit)
+    statement = base_statement.order_by(ExpenseType.created_at, ExpenseType.id).offset(skip).limit(limit)
     result = await db.execute(statement)
     expense_types = result.scalars().all()
 

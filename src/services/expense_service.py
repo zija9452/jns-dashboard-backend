@@ -64,7 +64,7 @@ class ExpenseService:
         statement = select(Expense)
         if created_by:
             statement = statement.where(Expense.created_by == created_by)
-        statement = statement.order_by(Expense.expense_date.desc()).offset(skip).limit(limit)
+        statement = statement.order_by(Expense.expense_date.desc(), Expense.id).offset(skip).limit(limit)
         result = await db.execute(statement)
         expenses = result.scalars().all()
         return expenses

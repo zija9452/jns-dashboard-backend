@@ -20,10 +20,17 @@ import uuid
 
 from ..database.database import get_db
 from ..models.user import User
+from ..config.branches import doc_prefix
+from ..models.audit_log import AuditAction, AuditLog
 from ..models.cash_deposit import CashDeposit
+from ..models.customer_invoice import CustomerInvoice
+from ..models.daily_cash import DailyCash
+from ..models.invoice import Invoice
+from ..models.refund import Refund
 from ..models.payment_proof import (
-    PaymentProof, PaymentProofApprove, PaymentProofCashierComment, PaymentProofImage, PaymentProofReject, is_online_method,
-    PROOF_MISSING, PROOF_PENDING, PROOF_APPROVED, PROOF_REJECTED, SOURCE_CUSTOMIZED,
+    PaymentMethodChange, PaymentProof, PaymentProofApprove, PaymentProofCashierComment, PaymentProofImage,
+    PaymentProofReject, is_online_method,
+    PROOF_MISSING, PROOF_PENDING, PROOF_APPROVED, PROOF_REJECTED, SOURCE_CUSTOMIZED, SOURCE_WALKIN,
 )
 from ..services.cloudinary_service import CloudinaryService
 from ..utils.firestore_signals import publish_signals, PAYMENTS_REVIEW_SIGNAL, PAYMENTS_CASHIER_SIGNAL
@@ -224,6 +231,225 @@ async def proofs_of_invoice(
         select(PaymentProof).where(PaymentProof.invoice_id == _parse_uuid(invoice_id)).order_by(PaymentProof.payment_date)
     )
     return {"data": await _proofs_response(db, result.scalars().all())}
+
+
+# ---------- change payment method (wrong method picked at billing) ----------
+# Admin / Sales only. Cash can always be changed, an online payment until its proof
+# is APPROVED (then locked for everyone). Plan: PAYMENT_METHOD_CHANGE_PLAN.md
+
+# Walk-in method -> daily_cash column (same mapping as create_walkin_invoice)
+WALKIN_METHOD_COLUMNS = {
+    "cash": "cash_sales",
+    "easypaisa zohaib": "easypaisa_zohaib_sales",
+    "easypaisa yasir": "easypaisa_yasir_sales",
+    "faysal bank": "bank_sales",
+}
+CUSTOMIZED_METHODS = [*WALKIN_METHOD_COLUMNS, "islami bank", "credit", "other"]  # same list as the invoice page
+
+
+def _bad_request(detail: str) -> HTTPException:
+    return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
+
+
+def _entry_method(entry: dict) -> str:
+    return str(entry.get("payment_method") or "cash").strip().lower()
+
+
+async def _bill_for_method_change(db: AsyncSession, invoice_no: str, lock: bool = False):
+    """(source, invoice, payments_history) of a walk-in or customized bill number."""
+    number = (invoice_no or "").strip().upper()
+    if number.startswith(doc_prefix("SIN")):
+        source, model = SOURCE_WALKIN, Invoice
+    elif number.startswith(doc_prefix("CIN")):
+        source, model = SOURCE_CUSTOMIZED, CustomerInvoice
+    else:
+        raise _bad_request(f"Write the full bill number, like {doc_prefix('SIN')}0001 or {doc_prefix('CIN')}0001")
+    statement = select(model).where(model.invoice_no == number)
+    if lock:
+        statement = statement.with_for_update().execution_options(populate_existing=True)
+    invoice = (await db.execute(statement)).scalar_one_or_none()
+    if not invoice:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Bill {number} not found")
+    try:
+        history = json.loads(invoice.payments_history or "[]")
+    except json.JSONDecodeError:
+        raise _bad_request("The payment history of this bill cannot be read")
+    return source, invoice, history
+
+
+async def _bill_block_reason(db: AsyncSession, source: str, invoice, history: list) -> Optional[str]:
+    """Why no payment of this bill can change its method (None = it can)."""
+    if source != SOURCE_WALKIN:
+        return None
+    # A refund already took its amount out of the old method's daily cash
+    if (await db.execute(select(func.count(Refund.id)).where(Refund.invoice_id == invoice.id))).scalar_one():
+        return "This bill has a refund, its payment method cannot be changed"
+    if len(history) != 1 or _entry_method(history[0]) != (invoice.payment_method or "cash").strip().lower():
+        return "The payments of this bill do not match, its payment method cannot be changed"
+    return None
+
+
+@router.get("/change-method")
+async def find_bill_for_method_change(
+    invoice_no: str,
+    current_user: User = Depends(admin_sales_required_from_session()),
+    db: AsyncSession = Depends(get_db),
+):
+    """The payments of a bill (cash ones too, they are not in Payments Record)."""
+    source, invoice, history = await _bill_for_method_change(db, invoice_no)
+    blocked = await _bill_block_reason(db, source, invoice, history)
+    proofs = (await db.execute(select(PaymentProof).where(PaymentProof.invoice_id == invoice.id))).scalars().all()
+    status_by_payment = {p.payment_id: p.status for p in proofs}
+    images = await _get_images(db, [p.id for p in proofs])
+    with_slip = {p.payment_id for p in proofs if images.get(p.id)}
+    payments = []
+    for index, entry in enumerate(history):
+        proof_status = status_by_payment.get(entry.get("id"))
+        payments.append({
+            "payment_index": index,
+            "payment_id": entry.get("id"),
+            "amount": float(entry.get("amount") or 0),
+            "payment_method": _entry_method(entry),
+            "date": entry.get("date"),
+            "status": proof_status,
+            "has_slip": entry.get("id") in with_slip,
+            "blocked": blocked or ("Payment is approved, its method is locked" if proof_status == PROOF_APPROVED else None),
+        })
+    return {
+        "type": source,
+        "invoice_no": invoice.invoice_no,
+        "customer_name": invoice.customer_name,
+        "payments": payments,
+    }
+
+
+@router.post("/change-method")
+async def change_payment_method(
+    body: PaymentMethodChange,
+    current_user: User = Depends(admin_sales_required_from_session()),
+    db: AsyncSession = Depends(get_db),
+):
+    """Move one payment to another method: bill, payment history, daily cash (walk-in)
+    and pay slip record change together, or nothing does. Logged in audit_logs."""
+    new_method = (body.new_method or "").strip().lower()
+    old_method = (body.old_method or "").strip().lower()
+    removed_images: List[Optional[str]] = []
+    try:
+        source, invoice, history = await _bill_for_method_change(db, body.invoice_no, lock=True)
+        if new_method not in (WALKIN_METHOD_COLUMNS if source == SOURCE_WALKIN else CUSTOMIZED_METHODS):
+            raise _bad_request("Select a valid payment method")
+        blocked = await _bill_block_reason(db, source, invoice, history)
+        if blocked:
+            raise _bad_request(blocked)
+
+        # The payment as the user saw it: by id, or by position for old payments without one
+        if body.payment_id:
+            index = next((i for i, e in enumerate(history) if e.get("id") == body.payment_id), None)
+        else:
+            index = body.payment_index
+            if index is not None and not (0 <= index < len(history) and not history[index].get("id")):
+                index = None
+        if index is None:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Payment not found, search the bill again")
+        entry = history[index]
+        if _entry_method(entry) != old_method:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                                detail=f"This payment is already {_entry_method(entry)}, refresh and check again")
+        if new_method == old_method:
+            raise _bad_request("Select a different payment method")
+        amount = Decimal(str(entry.get("amount") or 0))
+        if amount <= 0:
+            raise _bad_request("This payment has no amount")
+
+        # Locked, so an approve at the same moment waits or is seen here
+        proof = None
+        if entry.get("id"):
+            proof = (await db.execute(
+                select(PaymentProof)
+                .where(PaymentProof.invoice_id == invoice.id, PaymentProof.payment_id == entry["id"])
+                .with_for_update().execution_options(populate_existing=True)
+            )).scalar_one_or_none()
+        if proof and proof.status == PROOF_APPROVED:
+            raise _bad_request("Payment is approved, its method is locked")
+
+        # 1. Daily cash of the payment date (only walk-in sales are in it); total unchanged
+        if source == SOURCE_WALKIN:
+            daily_cash = (await db.execute(
+                select(DailyCash).where(DailyCash.date == invoice.payment_date.date())
+                .with_for_update().execution_options(populate_existing=True)
+            )).scalar_one_or_none()
+            old_column = WALKIN_METHOD_COLUMNS.get(old_method, "cash_sales")
+            new_column = WALKIN_METHOD_COLUMNS[new_method]
+            if not daily_cash:
+                raise _bad_request(f"There is no daily cash record of {invoice.payment_date:%d/%m/%Y}, nothing was changed")
+            # The column can be less than this bill, even go below 0: refunds of other
+            # days' bills are taken out of the day they are paid back
+            setattr(daily_cash, old_column, Decimal(str(getattr(daily_cash, old_column) or 0)) - amount)
+            setattr(daily_cash, new_column, Decimal(str(getattr(daily_cash, new_column) or 0)) + amount)
+            daily_cash.updated_at = date.today()
+            db.add(daily_cash)
+
+        # 2. Bill + payment history. A customized bill keeps the method of its first payment.
+        entry["payment_method"] = new_method
+        entry["id"] = entry.get("id") or str(uuid.uuid4())
+        invoice.payments_history = json.dumps(history)
+        if source == SOURCE_WALKIN or (index == 0 and (invoice.payment_method or "").strip().lower() == old_method):
+            invoice.payment_method = new_method
+        invoice.updated_at = datetime.now()
+        db.add(invoice)
+
+        # 3. Pay slip record
+        changes = {
+            "invoice_no": invoice.invoice_no, "payment_id": entry["id"], "amount": float(amount),
+            "old_method": old_method, "new_method": new_method, "old_proof_status": proof.status if proof else None,
+        }
+        if proof:
+            images = (await _get_images(db, [proof.id])).get(proof.id, [])
+            if is_online_method(new_method):
+                # Same slip, but it has to be checked against the new account
+                proof.payment_method = new_method
+                proof.status = PROOF_PENDING if images else PROOF_MISSING
+                proof.reject_reason = None
+                proof.reviewed_by = None
+                proof.reviewed_at = None
+                db.add(proof)
+            else:
+                removed_images = [i.public_id for i in images]
+                for image in images:
+                    await db.delete(image)
+                await db.flush()
+                await db.delete(proof)
+                proof = None
+        else:
+            proof = proof_for_payment(invoice, entry, current_user, source)
+            if proof:
+                proof.recorded_by = invoice.created_by  # who made the bill, not who corrected it
+                db.add(proof)
+
+        # 4. Who changed what
+        db.add(AuditLog(entity="PaymentMethod", action=AuditAction.UPDATE, user_id=current_user.id,
+                        changes=json.dumps(changes)))
+        await db.commit()
+    except HTTPException:
+        await db.rollback()
+        raise
+    except Exception as e:
+        await db.rollback()
+        logger.error(f"Payment method change of {body.invoice_no} failed: {e}")
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                            detail="Payment method could not be changed; nothing was changed")
+
+    logger.info(f"Payment method changed: {changes}")
+    if removed_images:
+        await _delete_cloudinary(removed_images)
+    await publish_signals(PAYMENTS_REVIEW_SIGNAL, PAYMENTS_CASHIER_SIGNAL)
+    if proof:
+        await db.refresh(proof)
+    return {
+        "invoice_no": changes["invoice_no"],
+        "payment_method": new_method,
+        "proof": (await _proofs_response(db, [proof]))[0] if proof else None,  # None = cash now
+    }
 
 
 @router.get("/{proof_id}")

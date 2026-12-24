@@ -7,6 +7,7 @@ import base64
 from datetime import datetime, date
 from decimal import Decimal
 from sqlalchemy import select, func
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 import logging
 
 from ..database.database import get_db
@@ -49,6 +50,40 @@ async def _return_stock(db: AsyncSession, item: dict, qty: int) -> None:
         if product_batch:
             product_batch.stock_level = max((product_batch.stock_level or 0) + qty, 0)
             db.add(product_batch)
+
+
+async def _open_daily_cash(db: AsyncSession, day: date) -> DailyCash:
+    """The day's cash record, locked. A refund before the day's first bill / opening balance
+    opens it at zero, so the refund is never left out of that day's cash."""
+    zero = Decimal('0')
+    await db.execute(
+        pg_insert(DailyCash).values(
+            id=uuid.uuid4(), date=day,
+            cash_opening=zero, cash_sales=zero,
+            easypaisa_zohaib_opening=zero, easypaisa_zohaib_sales=zero,
+            easypaisa_yasir_opening=zero, easypaisa_yasir_sales=zero,
+            bank_opening=zero, bank_sales=zero,
+            total_opening=zero, total_sales=zero,
+            created_at=date.today(), updated_at=date.today(),
+        ).on_conflict_do_nothing(index_elements=['date'])
+    )
+    return (await db.execute(
+        select(DailyCash).where(DailyCash.date == day).with_for_update()
+        .execution_options(populate_existing=True)
+    )).scalar_one()
+
+
+def _add_to_daily_cash(daily_cash: DailyCash, payment_method: Optional[str], amount: Decimal) -> None:
+    """Add amount to the day's column of the bill's payment method and its total
+    (a refund is a negative amount; giving it back is a positive one)."""
+    column = {
+        'easypaisa zohaib': 'easypaisa_zohaib_sales',
+        'easypaisa yasir': 'easypaisa_yasir_sales',
+        'faysal bank': 'bank_sales',
+    }.get((payment_method or 'cash').lower().strip(), 'cash_sales')
+    setattr(daily_cash, column, getattr(daily_cash, column) + amount)
+    daily_cash.total_sales = daily_cash.total_sales + amount
+    daily_cash.updated_at = date.today()
 
 
 @router.post("/refunds/walkin-invoice")
@@ -288,29 +323,9 @@ async def create_walkin_invoice_refund(
     # Uses the picked Refund Date (if provided) so a backdated refund adjusts
     # that day's cash drawer, not today's.
     refund_date_obj = refund_created_at.date() if refund_created_at else pkt_now().date()
-    daily_cash_result = await db.execute(select(DailyCash).where(DailyCash.date == refund_date_obj))
-    daily_cash = daily_cash_result.scalar_one_or_none()
-
-    if daily_cash:
-        refund_decimal = Decimal(str(refund_amount))
-        payment_method_lower = (invoice.payment_method or 'cash').lower().strip()
-
-        if payment_method_lower == 'cash':
-            daily_cash.cash_sales = daily_cash.cash_sales - refund_decimal
-        elif payment_method_lower == 'easypaisa zohaib':
-            daily_cash.easypaisa_zohaib_sales = daily_cash.easypaisa_zohaib_sales - refund_decimal
-        elif payment_method_lower == 'easypaisa yasir':
-            daily_cash.easypaisa_yasir_sales = daily_cash.easypaisa_yasir_sales - refund_decimal
-        elif payment_method_lower == 'faysal bank':
-            daily_cash.bank_sales = daily_cash.bank_sales - refund_decimal
-        else:
-            daily_cash.cash_sales = daily_cash.cash_sales - refund_decimal
-
-        daily_cash.total_sales = daily_cash.total_sales - refund_decimal
-        daily_cash.updated_at = date.today()
-        await db.commit()
-    # If there's no daily_cash row for that date, there's nothing to reconcile against —
-    # the original sale wasn't part of that day's opened cash drawer anyway.
+    daily_cash = await _open_daily_cash(db, refund_date_obj)
+    _add_to_daily_cash(daily_cash, invoice.payment_method, -Decimal(str(refund_amount)))
+    await db.commit()
 
     # Return success message instead of PDF
     return {
@@ -319,107 +334,6 @@ async def create_walkin_invoice_refund(
         "refund_id": str(refund_obj.id),
         "invoice_id": str(invoice_uuid),
         "refunded_amount": float(refund_amount)
-    }
-
-
-@router.get("/refunds/walkin-invoice/{refund_id}")
-async def get_walkin_invoice_refund(
-    refund_id: str,
-    current_user: User = Depends(admin_cashier_employee_required_from_session()),  # All authenticated users can access
-    db: AsyncSession = Depends(get_db)
-):
-    """
-    Get specific walk-in invoice refund by ID
-    """
-    try:
-        refund_uuid = uuid.UUID(refund_id)
-    except ValueError:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid refund ID format"
-        )
-
-    statement = select(Refund).where(Refund.id == refund_uuid)
-    result = await db.execute(statement)
-    refund = result.scalar_one_or_none()
-
-    if not refund:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Refund not found"
-        )
-
-    # Parse JSON fields for response
-    try:
-        refunded_items = json.loads(refund.items)
-    except:
-        refunded_items = []
-
-    return {
-        "refund_id": str(refund.id),
-        "invoice_id": str(refund.invoice_id),
-        "refunded_items": refunded_items,
-        "refund_amount": float(refund.amount),
-        "refund_reason": refund.reason,
-        "processed_by": str(refund.processed_by),
-        "created_at": refund.created_at.isoformat(),
-        "updated_at": refund.updated_at.isoformat()
-    }
-
-
-@router.get("/refunds/walkin-invoice/daily/{date_str}")
-async def get_daily_walkin_invoice_refunds(
-    date_str: str,
-    current_user: User = Depends(admin_cashier_employee_required_from_session()),  # All authenticated users can access
-    db: AsyncSession = Depends(get_db)
-):
-    """
-    Get all walk-in invoice refunds processed on a specific date with totals
-    """
-    try:
-        target_date = datetime.strptime(date_str, "%Y-%m-%d").date()
-    except ValueError:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid date format. Use YYYY-MM-DD."
-        )
-
-    # Query refunds created on the specific date
-    statement = select(Refund).where(
-        func.date(Refund.created_at) == target_date
-    )
-
-    result = await db.execute(statement)
-    refunds = result.scalars().all()
-
-    # Calculate total refund amounts
-    total_refund_amount = 0.0
-    refund_count = len(refunds)
-
-    refund_list = []
-    for refund in refunds:
-        try:
-            items_data = json.loads(refund.items)
-        except:
-            items_data = []
-
-        refund_list.append({
-            "refund_id": str(refund.id),
-            "invoice_id": str(refund.invoice_id),
-            "refunded_items": items_data,
-            "refund_amount": float(refund.amount),
-            "refund_reason": refund.reason,
-            "processed_by": str(refund.processed_by),
-            "created_at": refund.created_at.isoformat()
-        })
-
-        total_refund_amount += float(refund.amount)
-
-    return {
-        "date": date_str,
-        "total_refunds": refund_count,
-        "total_refund_amount": total_refund_amount,
-        "refunds": refund_list
     }
 
 
@@ -497,7 +411,7 @@ async def get_walkin_invoice_refunds(
     total_count = len((await db.execute(count_statement)).scalars().all())
 
     # Apply pagination and ordering
-    statement = base_statement.offset(skip).limit(limit).order_by(Refund.created_at.desc())
+    statement = base_statement.offset(skip).limit(limit).order_by(Refund.created_at.desc(), Refund.id)
 
     result = await db.execute(statement)
     refunds = result.scalars().all()
@@ -535,56 +449,6 @@ async def get_walkin_invoice_refunds(
     }
 
 
-@router.get("/refunds/walkin-invoice/invoice/{invoice_id}")
-async def get_refunds_for_walkin_invoice(
-    invoice_id: str,
-    current_user: User = Depends(admin_cashier_employee_required_from_session()),  # All authenticated users can access
-    db: AsyncSession = Depends(get_db)
-):
-    """
-    Get all refunds for a specific walk-in invoice
-    """
-    try:
-        invoice_uuid = uuid.UUID(invoice_id)
-    except ValueError:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid invoice ID format"
-        )
-
-    statement = select(Refund).where(Refund.invoice_id == invoice_uuid).order_by(Refund.created_at.desc())
-    result = await db.execute(statement)
-    refunds = result.scalars().all()
-
-    refund_list = []
-    total_refund_amount = 0.0
-
-    for rf in refunds:
-        try:
-            items_data = json.loads(rf.items)
-        except:
-            items_data = []
-
-        refund_list.append({
-            "refund_id": str(rf.id),
-            "invoice_id": str(rf.invoice_id),
-            "refunded_items": items_data,
-            "refund_amount": float(rf.amount),
-            "refund_reason": rf.reason,
-            "processed_by": str(rf.processed_by),
-            "created_at": rf.created_at.isoformat()
-        })
-
-        total_refund_amount += float(rf.amount)
-
-    return {
-        "invoice_id": invoice_id,
-        "refunds": refund_list,
-        "total_refund_amount": total_refund_amount,
-        "refund_count": len(refund_list)
-    }
-
-
 @router.put("/refunds/walkin-invoice/{refund_id}")
 async def update_walkin_invoice_refund(
     refund_id: str,
@@ -595,6 +459,7 @@ async def update_walkin_invoice_refund(
     """
     Update a specific walk-in invoice refund
     Allows updating refund details including date and amount
+    The day's cash follows: the refund goes back into its old day and out of its new one
     """
     from uuid import UUID
     from sqlalchemy import select
@@ -609,7 +474,7 @@ async def update_walkin_invoice_refund(
         )
 
     # Get the existing refund
-    statement = select(Refund).where(Refund.id == refund_uuid)
+    statement = select(Refund).where(Refund.id == refund_uuid).with_for_update()
     result = await db.execute(statement)
     refund = result.scalar_one_or_none()
 
@@ -619,11 +484,35 @@ async def update_walkin_invoice_refund(
             detail="Refund not found"
         )
 
+    old_day, old_amount = refund.created_at.date(), refund.amount
+
     # Update fields if provided
     update_data = refund_update.dict(exclude_unset=True)
+    if update_data.get('created_at') and update_data['created_at'].tzinfo is not None:
+        update_data['created_at'] = update_data['created_at'].replace(tzinfo=None)
     for field, value in update_data.items():
         if hasattr(refund, field):
             setattr(refund, field, value)
+
+    # Daily cash: same rule as a new refund, saved together with the refund itself
+    new_day = refund.created_at.date()
+    if new_day != old_day or refund.amount != old_amount:
+        rows = (await db.execute(
+            select(DailyCash).where(DailyCash.date.in_([old_day, new_day])).order_by(DailyCash.date).with_for_update()
+        )).scalars().all()
+        days = {row.date: row for row in rows}
+        if old_day in days and new_day not in days:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"No daily cash record for {new_day.strftime('%d/%m/%Y')}, so the refund cannot be moved to that date"
+            )
+        payment_method = (await db.execute(
+            select(Invoice.payment_method).where(Invoice.id == refund.invoice_id)
+        )).scalar_one_or_none()
+        if old_day in days:
+            _add_to_daily_cash(days[old_day], payment_method, old_amount)
+        if new_day in days:
+            _add_to_daily_cash(days[new_day], payment_method, -refund.amount)
 
     # Update the timestamp
     refund.updated_at = datetime.now()
@@ -634,63 +523,5 @@ async def update_walkin_invoice_refund(
     return {
         "success": True,
         "message": "Refund updated successfully",
-        "refund_id": str(refund.id)
-    }
-
-
-@router.delete("/refunds/walkin-invoice/{refund_id}")
-async def delete_walkin_invoice_refund(
-    refund_id: str,
-    current_user: User = Depends(admin_cashier_employee_required_from_session()),  # All authenticated users can access
-    db: AsyncSession = Depends(get_db)
-):
-    """
-    Delete a specific walk-in invoice refund
-    Also restores the inventory quantities that were refunded
-    """
-    from uuid import UUID
-    from sqlalchemy import select
-    from ..models.refund import Refund
-    from ..models.product import Product
-    
-    try:
-        refund_uuid = UUID(refund_id)
-    except ValueError:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid refund ID format"
-        )
-
-    # Get the existing refund
-    statement = select(Refund).where(Refund.id == refund_uuid)
-    result = await db.execute(statement)
-    refund = result.scalar_one_or_none()
-
-    if not refund:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Refund not found"
-        )
-
-    # Parse refunded items to restore inventory
-    try:
-        refunded_items = json.loads(refund.items)
-        for item in refunded_items:
-            quantity_returned = int(item.get('quantity_returned', 0) or 0)
-            if item.get('product_name') and quantity_returned:
-                # Deleting the refund takes the returned pieces off the shelf again -
-                # from the product and from its batch when it was a batch line
-                await _return_stock(db, item, -quantity_returned)
-    except Exception as e:
-        # If there's an error parsing items or updating inventory, continue with deletion
-        pass
-
-    # Delete the refund
-    await db.delete(refund)
-    await db.commit()
-
-    return {
-        "success": True,
-        "message": "Refund deleted successfully",
         "refund_id": str(refund.id)
     }

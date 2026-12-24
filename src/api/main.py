@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 import os
 from decimal import Decimal
 
-from src.routers import auth, users, products, customers, vendors, salesman, salesman_attendance, stock, expenses, customer_invoice, refunds, admin, pos, walkin_invoice, walkin_refund, category, brand, expense_type, sales_view, duplicate_bill, customer_category, ideal_price, rush_pricing, dtf_pricing, quotation, price_modifier, warehouse_stock, warehouse_customers, warehouse_vendors, warehouse_invoice, warehouse_sales_view, shop_order, demand, demand_category, demand_item, tournament, cash_deposit, payment_proof, ready_articles, warehouse_batches, shop_batches, qz
+from src.routers import auth, users, products, customers, vendors, salesman, salesman_attendance, stock, expenses, customer_invoice, admin, pos, walkin_invoice, walkin_refund, category, brand, expense_type, sales_view, duplicate_bill, customer_category, ideal_price, rush_pricing, dtf_pricing, quotation, price_modifier, warehouse_stock, warehouse_customers, warehouse_vendors, warehouse_invoice, warehouse_sales_view, shop_order, demand, demand_category, demand_item, tournament, cash_deposit, payment_proof, ready_articles, warehouse_batches, shop_batches, qz
 from src.utils.error_handlers import setup_error_handlers
 from src.middleware.security import SecurityHeadersMiddleware
 from src.utils.metrics import MetricsMiddleware, start_metrics_server
@@ -197,7 +197,6 @@ app.include_router(salesman_attendance.router, prefix="/salesman-attendance", ta
 app.include_router(stock.router, prefix="/stock", tags=["stock"])
 app.include_router(expenses.router, tags=["expenses"])
 app.include_router(customer_invoice.router, prefix="/customerinvoice", tags=["customer-invoice"])
-app.include_router(refunds.router, prefix="/refunds", tags=["refunds"])
 app.include_router(pos.router, prefix="/pos", tags=["pos"])
 app.include_router(admin.router, prefix="/admin", tags=["admin"])
 app.include_router(walkin_invoice.router, prefix="/walkininvoice", tags=["walkininvoice"])

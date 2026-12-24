@@ -351,7 +351,7 @@ async def list_quotations(
     count_result = await db.execute(select(func.count()).select_from(base.subquery()))
     total_count = count_result.scalar_one()
 
-    statement = base.order_by(Quotation.created_at.desc()).offset(skip).limit(limit)
+    statement = base.order_by(Quotation.created_at.desc(), Quotation.id).offset(skip).limit(limit)
     result = await db.execute(statement)
     quotations = result.scalars().all()
 

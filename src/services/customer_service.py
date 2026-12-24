@@ -59,7 +59,7 @@ class CustomerService:
         """
         Get a list of customers with pagination
         """
-        statement = select(Customer).offset(skip).limit(limit)
+        statement = select(Customer).order_by(Customer.created_at, Customer.id).offset(skip).limit(limit)
         result = await db.execute(statement)
         customers = result.scalars().all()
         return customers

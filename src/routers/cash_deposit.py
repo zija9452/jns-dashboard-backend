@@ -294,7 +294,7 @@ async def list_deposits(
     total = (await db.execute(count_statement)).scalar_one()
 
     statement = _apply_filters(select(CashDeposit), current_user, status_filter, search)
-    statement = statement.order_by(CashDeposit.submitted_at.desc()).offset((page - 1) * limit).limit(limit)
+    statement = statement.order_by(CashDeposit.submitted_at.desc(), CashDeposit.id).offset((page - 1) * limit).limit(limit)
     deposits = (await db.execute(statement)).scalars().all()
 
     slips_by_deposit = await _get_slips(db, [d.id for d in deposits])

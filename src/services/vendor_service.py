@@ -58,7 +58,7 @@ class VendorService:
         """
         Get a list of vendors with pagination
         """
-        statement = select(Vendor).offset(skip).limit(limit)
+        statement = select(Vendor).order_by(Vendor.created_at, Vendor.id).offset(skip).limit(limit)
         result = await db.execute(statement)
         vendors = result.scalars().all()
         return vendors

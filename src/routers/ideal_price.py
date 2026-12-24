@@ -202,7 +202,7 @@ async def get_ideal_prices(
     count_result = await db.execute(count_statement)
     total_count = len(count_result.scalars().all())
 
-    statement = base_statement.order_by(IdealPrice.created_at.desc()).offset(skip).limit(limit)
+    statement = base_statement.order_by(IdealPrice.created_at.desc(), IdealPrice.id).offset(skip).limit(limit)
     result = await db.execute(statement)
     prices = result.scalars().all()
 

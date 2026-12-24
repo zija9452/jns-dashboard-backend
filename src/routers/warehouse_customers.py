@@ -65,7 +65,7 @@ async def view_customers(
     count_result = await db.execute(count_statement)
     total_count = count_result.scalar() or 0
 
-    statement = base_statement.offset(skip).limit(limit)
+    statement = base_statement.order_by(WarehouseCustomer.created_at, WarehouseCustomer.id).offset(skip).limit(limit)
     result = await db.execute(statement)
     customers = result.scalars().all()
 

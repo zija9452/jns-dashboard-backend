@@ -78,7 +78,7 @@ class UserService:
         """
         Get a list of users with pagination
         """
-        statement = select(User).offset(skip).limit(limit)
+        statement = select(User).order_by(User.created_at, User.id).offset(skip).limit(limit)
         result = await db.execute(statement)
         users = result.scalars().all()
         return users
